@@ -146,6 +146,13 @@ impl MeshProvider for TestMeshes {
                     triangles,
                 }))
             }
+            MeshSource::Generated(m) => {
+                let (vertices, triangles) = m.collision_triangles();
+                Ok(Arc::new(MeshGeometry {
+                    vertices,
+                    triangles,
+                }))
+            }
         }
     }
 

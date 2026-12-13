@@ -792,6 +792,7 @@ fn vanish() {
 | `apply_impulse(i: vec3)` | | Instant velocity change × mass. |
 | `apply_torque(t: vec3)` / `apply_torque_impulse(t: vec3)` | | Rotational equivalents. |
 | `set_mesh(shape: str)` | | Primitive mesh: `cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`, `wedge` (a solid ramp rising along +Z; `ramp` works too). |
+| `set_mesh_data(positions: [vec3], normals: [vec3], uvs: [vec2], colors: [vec3], indices: [int])` | | Mesh built by the script (see [Generated meshes](#generated-meshes)): vertex positions in the entity's space, three `indices` per triangle (counter-clockwise from the front). `normals`, `uvs` and `colors` (linear RGB, multiplied with the material colour) are each empty or one per vertex; empty normals are computed from the triangles. Adds a mesh renderer when the entity has none. At most 1,048,576 vertices and triangles; bad data (NaN, an index out of range, an attribute of the wrong length) is an error. |
 | `add_rigid_body(kind: str)` | | `dynamic`, `fixed`, `kinematic`, `kinematic_velocity`. |
 | `add_box_collider(half_extents: vec3)` | | |
 | `add_sphere_collider(radius: float)` | | |
@@ -843,6 +844,35 @@ fn vanish() {
 | `set_jump_height(h: float)` / `set_gravity_scale(s: float)` | | Motor tuning from scripts (power-ups, low gravity zones): 0..1000 m, -100..100. |
 | `move_and_slide(velocity: vec3, dt: float)` | `vec3` | Move the character by `velocity * dt`, sliding along walls, climbing steps and slopes, snapping to the ground and riding the platform it stands on (moving and turning platforms carry its position; its facing is left to the script), and pressing dynamic bodies it stands on with its weight. Returns the motion actually made; the transform is updated immediately. Add gravity to `velocity` yourself. NaN, a `dt` outside (0, 1], more than 1000 m in one call or a zero scale is an error. |
 | `set_step_height(h: float)` / `set_max_slope(degrees: float)` / `set_snap_to_ground(distance: float)` | | Character tuning (defaults 0.3 m, 45°, 0.2 m). |
+
+### Generated meshes
+
+`set_mesh_data` gives an entity a mesh the script built: a block world
+meshes each chunk from its voxels, a terrain brush rebuilds the tiles it
+touched, a rope rebuilds its strip. The arrays are copied once per call,
+so call it when the geometry changes, not every frame for a mesh that
+stays the same. Each call makes a new mesh version: the old version's GPU
+mesh is freed at the next frame, and a mesh collider built from the
+entity's previous generated mesh (`add_mesh_collider("trimesh")` or
+`"convex"`) is rebuilt from the new one. A mesh with no triangles draws
+nothing (remove its collider: a triangle mesh collider needs triangles).
+
+```spark
+// One upward-facing quad with a texture-atlas tile and baked shading.
+let p = [vec3(0, 1, 0), vec3(0, 1, 1), vec3(1, 1, 1), vec3(1, 1, 0)]
+let uv = [vec2(0, 0), vec2(0, 0.25), vec2(0.25, 0.25), vec2(0.25, 0)]
+let shade = [vec3(1, 1, 1), vec3(0.6, 0.6, 0.6), vec3(1, 1, 1), vec3(1, 1, 1)]
+let no_normals: [vec3] = []
+self.set_mesh_data(p, no_normals, uv, shade, [0, 1, 2, 0, 2, 3])
+self.add_mesh_collider("trimesh")
+```
+
+Vertices are not shared between faces unless the script shares them, so
+flat-shaded geometry (blocks) lists each face's corners separately and
+smooth geometry (terrain) shares them. The mesh draws with the entity's
+material (`material_asset`, `color`, ...); a pixel-art texture atlas
+wants a material asset with `filter: Nearest` for crisp texels. The scene keeps the mesh if it
+is saved while one exists (Godot's `ArrayMesh`, Unity's `Mesh.SetVertices`).
 
 ## `world`
 

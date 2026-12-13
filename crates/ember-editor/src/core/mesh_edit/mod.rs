@@ -505,6 +505,10 @@ fn convertible(world: &World, id: EntityId) -> EditorResult<Convertible> {
     match world.get::<MeshRenderer>(id).map(|m| m.mesh.clone()) {
         Some(MeshSource::Editable(m)) => Ok(Convertible::Editable(m)),
         Some(MeshSource::Primitive(p)) => Ok(Convertible::Primitive(p)),
+        Some(MeshSource::Generated(_)) => Err(invalid(format!(
+            "`{}` draws a mesh a script generated; only blockout pieces, built-in shapes and editable meshes can be edited as meshes",
+            world.name(id)
+        ))),
         Some(MeshSource::Gltf { .. }) => Err(invalid(format!(
             "`{}` uses an imported model; only blockout pieces, built-in shapes and editable meshes can be edited as meshes",
             world.name(id)

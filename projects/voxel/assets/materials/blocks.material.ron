@@ -1,0 +1,7 @@
+// The block atlas (tools/make_atlas.py): nearest filtering keeps the texels crisp.
+(
+  metallic: 0.0,
+  roughness: 0.92,
+  base_color_texture: "assets/textures/atlas.png",
+  filter: Nearest,
+)

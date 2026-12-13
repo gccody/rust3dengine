@@ -1769,6 +1769,26 @@ fn component_body(
                             }
                         });
                     }
+                    MeshSource::Generated(mesh) => {
+                        let (v, t) = (mesh.positions.len(), mesh.triangle_count());
+                        row(u, "Mesh", |u| {
+                            // Cut to the column like a model path; the tooltip has it all.
+                            u.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{}  Generated · {t} tris",
+                                        icons::POLYGON
+                                    ))
+                                    .color(PALETTE.text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(format!(
+                                "Built by a script at run time (entity.set_mesh_data): \
+                                 {v} vertices, {t} triangles. It cannot be edited here."
+                            ));
+                        });
+                    }
                     #[allow(unreachable_patterns)]
                     _ => {}
                 }

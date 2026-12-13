@@ -1,0 +1,213 @@
+// Strata - block types, world dimensions, the texture atlas layout and the
+// terrain noise. A module (no state): the terrain and the player import it.
+
+// ---- world size (in blocks)
+const CHUNK = 16
+const CHUNKS_X = 8
+const CHUNKS_Z = 8
+const SIZE_X = 128              // CHUNK * CHUNKS_X
+const SIZE_Z = 128              // CHUNK * CHUNKS_Z
+const HEIGHT = 48
+const LAYER = 16384             // SIZE_X * SIZE_Z: index step of one block up
+
+// ---- block types
+const AIR = 0
+const MOSS = 1                  // grass-topped soil
+const SOIL = 2
+const ROCK = 3
+const DUNE = 4                  // sand
+const BARK = 5                  // tree trunk
+const CANOPY = 6                // leaves
+const BOARDS = 7
+const BRICKS = 8
+const FROST = 9                 // snow-capped rock
+const BLOCK_TYPES = 10
+
+// ---- faces: +X, -X, +Y, -Y, +Z, -Z
+const FACE_PX = 0
+const FACE_NX = 1
+const FACE_PY = 2
+const FACE_NY = 3
+const FACE_PZ = 4
+const FACE_NZ = 5
+
+// ---- atlas: 4x4 cells of 32 px, a 16 px tile centred in each (128 px)
+const ATLAS_GRID = 4
+const TILE_UV = 0.125           // 16 / 128
+const PAD_UV = 0.0625           // 8 / 128
+const CELL_UV = 0.25            // 32 / 128
+
+/// Index of block (x, y, z) in the world array (no bounds check).
+fn index(x: int, y: int, z: int) -> int {
+    return (y * SIZE_Z + z) * SIZE_X + x
+}
+
+/// Whether (x, y, z) is inside the world.
+fn inside(x: int, y: int, z: int) -> bool {
+    return x >= 0 and x < SIZE_X and y >= 0 and y < HEIGHT and z >= 0 and z < SIZE_Z
+}
+
+/// Blocks you can stand on and that hide the faces behind them.
+fn solid(b: int) -> bool {
+    return b != AIR
+}
+
+/// The atlas tile of face `face` of block `b` (see tools/make_atlas.py).
+fn tile_of(b: int, face: int) -> int {
+    if b == MOSS {
+        if face == FACE_PY { return 0 }
+        if face == FACE_NY { return 2 }
+        return 1
+    }
+    if b == SOIL { return 2 }
+    if b == ROCK { return 3 }
+    if b == DUNE { return 4 }
+    if b == BARK {
+        if face == FACE_PY or face == FACE_NY { return 6 }
+        return 5
+    }
+    if b == CANOPY { return 7 }
+    if b == BOARDS { return 8 }
+    if b == BRICKS { return 9 }
+    if b == FROST {
+        if face == FACE_PY { return 10 }
+        if face == FACE_NY { return 3 }
+        return 11
+    }
+    return 3
+}
+
+/// Top-left texture coordinate of atlas tile `t`.
+fn tile_origin(t: int) -> vec2 {
+    let col = t % ATLAS_GRID
+    let row = t / ATLAS_GRID
+    return vec2(float(col) * CELL_UV + PAD_UV, float(row) * CELL_UV + PAD_UV)
+}
+
+/// Display name of a block type (HUD).
+fn name_of(b: int) -> str {
+    if b == MOSS { return "Moss" }
+    if b == SOIL { return "Soil" }
+    if b == ROCK { return "Rock" }
+    if b == DUNE { return "Dune sand" }
+    if b == BARK { return "Bark" }
+    if b == CANOPY { return "Canopy" }
+    if b == BOARDS { return "Boards" }
+    if b == BRICKS { return "Bricks" }
+    if b == FROST { return "Frost" }
+    return "Air"
+}
+
+/// Hotbar icon of a block type.
+fn icon_of(b: int) -> str {
+    if b == MOSS { return "assets/textures/icons/moss.png" }
+    if b == SOIL { return "assets/textures/icons/soil.png" }
+    if b == ROCK { return "assets/textures/icons/rock.png" }
+    if b == DUNE { return "assets/textures/icons/dune.png" }
+    if b == BARK { return "assets/textures/icons/bark.png" }
+    if b == CANOPY { return "assets/textures/icons/canopy.png" }
+    if b == BOARDS { return "assets/textures/icons/boards.png" }
+    if b == BRICKS { return "assets/textures/icons/bricks.png" }
+    return "assets/textures/icons/frost.png"
+}
+
+// ---- noise
+
+/// A pseudo-random value in [0, 1) for integer lattice point (x, z).
+fn hash2(x: int, z: int, seed: int) -> float {
+    var h = x * 374761393 + z * 668265263 + seed * 144269504
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    return float(h & 65535) / 65536.0
+}
+
+fn smooth(t: float) -> float {
+    return t * t * (3.0 - 2.0 * t)
+}
+
+/// Smooth value noise in [0, 1) at (x, z), one lattice cell per unit.
+fn value_noise(x: float, z: float, seed: int) -> float {
+    let fx = math.floor(x)
+    let fz = math.floor(z)
+    let ix = int(fx)
+    let iz = int(fz)
+    let tx = smooth(x - fx)
+    let tz = smooth(z - fz)
+    let a = hash2(ix, iz, seed)
+    let b = hash2(ix + 1, iz, seed)
+    let c = hash2(ix, iz + 1, seed)
+    let d = hash2(ix + 1, iz + 1, seed)
+    let top = a + (b - a) * tx
+    let bottom = c + (d - c) * tx
+    return top + (bottom - top) * tz
+}
+
+/// Fractal noise: `octaves` layers of value noise, each twice as fine and
+/// half as strong. In [0, 1).
+fn fbm(x: float, z: float, seed: int, octaves: int) -> float {
+    var sum = 0.0
+    var amp = 0.5
+    var norm = 0.0
+    var f = 1.0
+    for o in 0..octaves {
+        sum += value_noise(x * f, z * f, seed + o * 31) * amp
+        norm += amp
+        amp *= 0.5
+        f *= 2.0
+    }
+    return sum / norm
+}
+
+/// Height of the ground (the top solid block) at column (x, z).
+fn ground_height(x: int, z: int, seed: int) -> int {
+    let fx = float(x)
+    let fz = float(z)
+    let rolling = fbm(fx * 0.025, fz * 0.025, seed, 4)
+    let ridges = fbm(fx * 0.012 + 40.0, fz * 0.012 - 17.0, seed + 7, 3)
+    var h = 10.0 + rolling * 16.0
+    if ridges > 0.52 {
+        h += (ridges - 0.52) * 70.0
+    }
+    return math.clamp(int(h), 2, HEIGHT - 9)
+}
+
+/// The block at height y of a column whose ground is at `top`.
+fn column_block(y: int, top: int) -> int {
+    if y > top { return AIR }
+    if top <= 13 {
+        // Low ground: dunes.
+        if y >= top - 3 { return DUNE }
+        return ROCK
+    }
+    if top >= 33 {
+        // High ground: bare rock under frost.
+        if y == top { return FROST }
+        return ROCK
+    }
+    if y == top { return MOSS }
+    if y >= top - 3 { return SOIL }
+    return ROCK
+}
+
+test "atlas tiles" {
+    assert_eq(tile_of(MOSS, FACE_PY), 0)
+    assert_eq(tile_of(MOSS, FACE_PX), 1)
+    assert_eq(tile_of(BARK, FACE_NY), 6)
+    assert_eq(tile_origin(5), vec2(0.3125, 0.3125))
+}
+
+test "noise stays in range and is deterministic" {
+    for i in 0..200 {
+        let v = value_noise(float(i) * 0.37, float(i) * -0.21, 3)
+        assert(v >= 0.0 and v < 1.0)
+    }
+    assert_eq(ground_height(10, 20, 1), ground_height(10, 20, 1))
+}
+
+test "columns" {
+    assert_eq(column_block(20, 20), MOSS)
+    assert_eq(column_block(18, 20), SOIL)
+    assert_eq(column_block(21, 20), AIR)
+    assert_eq(column_block(12, 12), DUNE)
+    assert_eq(column_block(35, 35), FROST)
+}

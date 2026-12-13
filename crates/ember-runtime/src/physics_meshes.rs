@@ -132,6 +132,9 @@ impl AssetMeshProvider {
             // slots are empty parts), so a part index is a slot like a glTF
             // primitive's.
             MeshSource::Editable(m) => Ok(editable_parts(m)),
+            MeshSource::Generated(m) => Ok(vec![
+                u32::try_from(m.triangles().count()).unwrap_or(u32::MAX),
+            ]),
             MeshSource::Gltf { path, node } => self.with_model(path, |model| {
                 model
                     .node_parts
@@ -222,6 +225,13 @@ impl MeshProvider for AssetMeshProvider {
                 Ok(geometry)
             }
             MeshSource::Editable(m) => Ok(Arc::new(editable_geometry(m))),
+            MeshSource::Generated(m) => {
+                let (vertices, triangles) = m.collision_triangles();
+                Ok(Arc::new(MeshGeometry {
+                    vertices,
+                    triangles,
+                }))
+            }
             MeshSource::Gltf { path, node } => self.with_model(path, |model| {
                 let nodes = &model.nodes;
                 nodes

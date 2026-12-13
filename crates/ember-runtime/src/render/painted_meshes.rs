@@ -54,6 +54,7 @@ fn part_key(mesh: &MeshSource, part: usize) -> String {
         MeshSource::Primitive(p) => format!("p:{p:?}:{part}"),
         MeshSource::Gltf { path, node } => format!("g:{path}#{node}:{part}"),
         MeshSource::Editable(m) => format!("e:{}:{part}", Arc::as_ptr(m) as usize),
+        MeshSource::Generated(m) => format!("s:{}:{part}", Arc::as_ptr(m) as usize),
     }
 }
 

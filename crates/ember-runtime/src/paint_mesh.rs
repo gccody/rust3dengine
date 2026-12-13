@@ -48,6 +48,7 @@ pub fn paint_parts(
 ) -> Result<Vec<MeshData>, PaintMeshError> {
     match mesh {
         MeshSource::Primitive(p) => Ok(vec![crate::render::primitive_mesh(*p)]),
+        MeshSource::Generated(m) => Ok(vec![crate::render::generated_mesh_data(m)]),
         MeshSource::Editable(m) => Ok(crate::render::editable_mesh_parts(m)
             .into_iter()
             .map(|(_, data)| data)

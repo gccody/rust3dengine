@@ -280,6 +280,10 @@ pub enum MeshSource {
     /// mode makes and changes these; see [`crate::editable_mesh`]). Shared
     /// (`Arc`) so undo snapshots, colliders and copies do not duplicate it.
     Editable(std::sync::Arc<crate::editable_mesh::EditableMesh>),
+    /// A triangle mesh made by code at run time (a script's
+    /// `entity.set_mesh_data`; see [`crate::generated_mesh`]). Shared (`Arc`)
+    /// and replaced, never changed, so caches keyed by the version see edits.
+    Generated(std::sync::Arc<crate::generated_mesh::GeneratedMesh>),
 }
 
 impl MeshSource {
@@ -287,6 +291,14 @@ impl MeshSource {
     pub fn editable(&self) -> Option<&crate::editable_mesh::EditableMesh> {
         match self {
             MeshSource::Editable(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The generated mesh, when this is one.
+    pub fn generated(&self) -> Option<&crate::generated_mesh::GeneratedMesh> {
+        match self {
+            MeshSource::Generated(m) => Some(m),
             _ => None,
         }
     }

@@ -76,6 +76,7 @@ use ember_renderer::{
 };
 
 mod editable_meshes;
+mod generated_meshes;
 mod lightmaps;
 mod model_loads;
 mod painted_meshes;
@@ -89,6 +90,7 @@ pub use lightmaps::{
 };
 
 pub use editable_meshes::editable_mesh_parts;
+pub use generated_meshes::generated_mesh_data;
 
 pub use model_loads::ModelLoad;
 
@@ -1351,6 +1353,8 @@ pub struct SceneRenderer {
     primitives: HashMap<Primitive, MeshHandle>,
     /// GPU meshes of the scene's editable meshes (see `editable_meshes`).
     editable_meshes: editable_meshes::EditableCache,
+    /// GPU meshes of the meshes scripts generate (see `generated_meshes`).
+    generated_meshes: generated_meshes::GeneratedCache,
     /// GPU meshes of vertex-painted instances (see `painted_meshes`).
     painted: painted_meshes::PaintedCache,
     models: HashMap<String, CachedModel>,
@@ -1778,6 +1782,7 @@ impl SceneRenderer {
             renderer: Renderer::new(ctx, format)?,
             primitives: HashMap::new(),
             editable_meshes: HashMap::new(),
+            generated_meshes: HashMap::new(),
             painted: painted_meshes::PaintedCache::default(),
             models: HashMap::new(),
             textures: HashMap::new(),
@@ -2827,6 +2832,7 @@ impl SceneRenderer {
         };
         self.extract_count += 1;
         self.sweep_editable_meshes();
+        self.sweep_generated_meshes();
         self.sweep_painted_meshes();
         let meshes = ember_core::profiler::scope("extract: meshes");
         // Only what changed since the last extraction of this view when the draws are still
@@ -3115,6 +3121,7 @@ impl SceneRenderer {
             hits.extend(renderables.iter().map(valid));
         }
         drop(gather);
+        let drawn_entities = renderables.len();
         let _scope = ember_core::profiler::scope("extract: draws");
         let (mut entities, mut volatile, spare) = self
             .retained
@@ -3225,11 +3232,16 @@ impl SceneRenderer {
             self.cache_hits = cached;
         }
         drop(query);
-        // Entries of entities that were not drawn this time (despawned, hidden) go once
-        // they outnumber the rest.
+        // Entries of entities that were not drawn this time go: hidden and inactive ones
+        // once they outnumber the rest, despawned ones at once (as the incremental path
+        // does), since they may hold the last reference to a replaced generated mesh
+        // whose GPU mesh is freed when nothing else holds it.
+        let now = self.extract_count;
         if self.draw_cache.len() > 64 + 2 * self.draws.len() {
-            let now = self.extract_count;
             self.draw_cache.retain(|_, c| *c.last_used.get_mut() == now);
+        } else if self.draw_cache.len() > drawn_entities {
+            self.draw_cache
+                .retain(|id, c| *c.last_used.get_mut() == now || world.contains(*id));
         }
         self.delta.revision += 1;
         self.delta.base = None;
@@ -3991,6 +4003,30 @@ impl SceneRenderer {
                 let material = self.material(ctx, assets, &source);
                 self.draws.push(DrawItem {
                     mesh,
+                    material,
+                    transform,
+                    cast_shadows: mr.cast_shadows,
+                    single_sided_shadows: !mr.double_sided_shadows,
+                    decal_layers: mr.decal_layers,
+                    deform: None,
+                    fade,
+                    lod: DrawLod::ALL,
+                    lightmap: None,
+                });
+            }
+            MeshSource::Generated(m) => {
+                let handle = match paint.and_then(|v| self.painted_part(ctx, assets, mesh, v, 0)) {
+                    Some(painted) => painted,
+                    None => self.generated(ctx, m),
+                };
+                let source = self.asset_material(assets, mr).unwrap_or_else(|| {
+                    let mut m = mr.material.clone();
+                    mr.material_overrides.apply(&mut m);
+                    m
+                });
+                let material = self.material(ctx, assets, &source);
+                self.draws.push(DrawItem {
+                    mesh: handle,
                     material,
                     transform,
                     cast_shadows: mr.cast_shadows,
@@ -5061,6 +5097,11 @@ impl SceneRenderer {
             MeshSource::Editable(m) => {
                 let (min, max) = m.bounds()?;
                 Some(Aabb { min, max })
+            }
+            MeshSource::Generated(m) => {
+                // The GPU mesh's bounds (kept with it) instead of walking the vertices.
+                let h = self.generated(ctx, m);
+                self.renderer.mesh_bounds(h)
             }
             MeshSource::Gltf { path, node } => {
                 let model = self.model(ctx, assets, path)?;

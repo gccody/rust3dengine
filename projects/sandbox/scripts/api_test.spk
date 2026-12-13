@@ -976,6 +976,7 @@ var lab_heavy: entity
 var lab_locked: entity
 var lab_mesh_node: entity
 var lab_terrain: entity
+var lab_generated: entity
 var lab_van: entity
 var lab_van_wheel: entity
 var hero_moved = vec3(0, 0, 0)
@@ -1113,6 +1114,21 @@ fn physics_lab_setup() {
     ramp.position = vec3(64, 0, -10)
     ramp.add_trimesh_collider([vec3(-2, 0, -2), vec3(2, 0, -2), vec3(2, 1, 2), vec3(-2, 1, 2)], [0, 2, 1, 0, 3, 2])
     check(ramp.has_component("mesh_collider"), "add_trimesh_collider")
+    // A mesh built by the script: drawn, collided with, and rebuilt (the
+    // mesh collider follows the new mesh).
+    lab_generated = world.spawn("Lab Generated")
+    lab_generated.position = vec3(100, 0, 0)
+    let quad = [vec3(-2, 2, -2), vec3(-2, 2, 2), vec3(2, 2, 2), vec3(2, 2, -2)]
+    let no_normals: [vec3] = []
+    let no_colors: [vec3] = []
+    lab_generated.set_mesh_data(quad, no_normals, [vec2(0, 0), vec2(0, 1), vec2(1, 1), vec2(1, 0)], no_colors, [0, 1, 2, 0, 2, 3])
+    check(lab_generated.has_component("mesh_renderer"), "set_mesh_data adds a mesh renderer")
+    lab_generated.add_mesh_collider("trimesh")
+    let raised = [vec3(-2, 3, -2), vec3(-2, 3, 2), vec3(2, 3, 2), vec3(2, 3, -2)]
+    let up = vec3(0, 1, 0)
+    let grey = vec3(0.5, 0.5, 0.5)
+    lab_generated.set_mesh_data(raised, [up, up, up, up], [vec2(0, 0), vec2(0, 1), vec2(1, 1), vec2(1, 0)], [grey, grey, grey, grey], [0, 1, 2, 0, 2, 3])
+    check(lab_generated.has_component("mesh_collider"), "set_mesh_data keeps the mesh collider")
 
     // Mass, centre of mass and axis locks.
     lab_heavy = lab_box(vec3(52, 0.5, 6), vec3(1, 1, 1), "dynamic")
@@ -1155,6 +1171,8 @@ fn physics_lab_queries() {
     check(physics.overlap_sphere_masked(vec3(50, 3, 0), 1.0, physics.layer("debris")).len() == 0, "overlap_sphere_masked")
     check(physics.raycast_masked(vec3(80, 10, 0), down, 20.0, all), "heightfield is hit")
     check(physics.hit_entity() == lab_terrain and near(physics.hit_point().y, 1.0), "heightfield height")
+    check(physics.raycast_masked(vec3(100, 10, 0), down, 20.0, all), "generated mesh collider is hit")
+    check(physics.hit_entity() == lab_generated and near(physics.hit_point().y, 3.0), "mesh collider follows set_mesh_data")
     let crate_top = lab_mesh_node.world_position + vec3(0, 5, 0)
     check(physics.raycast(crate_top, down, 10.0) and physics.hit_entity() == lab_mesh_node, "trimesh collider is hit")
     check(lab_door.has_joint(), "joint is active")

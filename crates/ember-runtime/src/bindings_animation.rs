@@ -139,7 +139,7 @@ fn morph_weights(state: &mut GameState, id: EntityId) -> Vec<f32> {
         .get::<MeshRenderer>(id)
         .and_then(|m| match &m.mesh {
             MeshSource::Gltf { path, node } => Some((path.clone(), *node)),
-            MeshSource::Primitive(_) | MeshSource::Editable(_) => None,
+            MeshSource::Primitive(_) | MeshSource::Editable(_) | MeshSource::Generated(_) => None,
         });
     let mut weights = source
         .and_then(|(path, node)| {

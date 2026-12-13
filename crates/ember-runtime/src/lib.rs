@@ -24,6 +24,7 @@ pub mod bindings_data;
 mod bindings_input;
 mod bindings_lighting;
 pub mod bindings_lookdev;
+mod bindings_mesh;
 pub mod bindings_names;
 mod bindings_nav;
 mod bindings_net;

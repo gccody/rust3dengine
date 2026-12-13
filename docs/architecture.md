@@ -990,6 +990,19 @@ mesh's own faces, a gizmo on the sub-selection, toolbar and keys) and
 `gui::draw_tool` the draw-to-create tool; both keep their geometry in
 plain tested functions.
 
+**Generated meshes.** Scripts build meshes at run time with
+`entity.set_mesh_data` (`ember-runtime/src/bindings_mesh.rs`): plain
+triangle arrays with optional normals, per-vertex texture coordinates and
+colours, stored as `MeshSource::Generated` (`ember_core::generated_mesh`).
+Like editable meshes each version is an immutable `Arc` that every reader
+follows (drawing, mesh colliders, lightmap bakes, navmesh baking); unlike
+them they are replaced often (a block world remeshes a chunk on every
+edit), so `render::generated_meshes` frees a version's GPU mesh at the
+first extraction where its cache holds the last reference, and the binding
+points a mesh collider built from the previous version at the new one.
+The editor shows them read-only. `projects/voxel` (Strata) is the
+worked example.
+
 **Scene view.** The editor camera (`ember_editor::camera`) is perspective
 or orthographic; orthographic axis views keep the eye at the orbit
 position (shadow distance, LOD selection, fog and light importance all

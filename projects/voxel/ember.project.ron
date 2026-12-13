@@ -1,0 +1,19 @@
+(
+  name: "Strata",
+  version: "0.1.0",
+  identifier: "strata-voxel-demo",
+  startup_scene: "scenes/main.scene.ron",
+  window: (
+    title: "Strata",
+    width: 1600,
+    height: 900,
+    vsync: true,
+    fullscreen: false,
+    resizable: true,
+  ),
+  simulation: (
+    fixed_hz: 60.0,
+    max_steps_per_frame: 4,
+    script_instruction_budget: 60000000,
+  ),
+)

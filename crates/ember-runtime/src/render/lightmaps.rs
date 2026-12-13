@@ -116,6 +116,10 @@ pub fn lightmap_key(mesh: &MeshSource, transform: &Mat4) -> u64 {
             2u8.hash(&mut h);
             m.hash(&mut h);
         }
+        MeshSource::Generated(m) => {
+            3u8.hash(&mut h);
+            m.hash(&mut h);
+        }
     }
     place_hash(transform, &mut h);
     h.finish()
@@ -520,6 +524,10 @@ impl SceneRenderer {
             MeshSource::Primitive(p) => {
                 let surface = own(self, textures);
                 push(0, primitive_mesh(*p), surface);
+            }
+            MeshSource::Generated(m) => {
+                let surface = own(self, textures);
+                push(0, super::generated_mesh_data(m), surface);
             }
             MeshSource::Editable(m) => {
                 let main = own(self, textures);

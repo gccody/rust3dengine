@@ -464,6 +464,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_net::register(&mut r)?;
     crate::bindings_platform::register(&mut r)?;
     crate::bindings_physics::register(&mut r)?;
+    crate::bindings_mesh::register(&mut r)?;
     crate::bindings_character::register(&mut r)?;
     crate::bindings_vehicle::register(&mut r)?;
     crate::bindings_animation::register(&mut r)?;

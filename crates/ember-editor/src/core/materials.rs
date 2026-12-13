@@ -1388,7 +1388,7 @@ impl EditorCore {
                 let prims = info.nodes.get(*node).cloned().unwrap_or_default();
                 (prims.len(), Some((info, prims)))
             }
-            MeshSource::Primitive(_) => (1, None),
+            MeshSource::Primitive(_) | MeshSource::Generated(_) => (1, None),
             MeshSource::Editable(m) => (m.max_material() as usize + 1, None),
         };
         let editable = matches!(mr.mesh, MeshSource::Editable(_));

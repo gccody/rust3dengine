@@ -1,0 +1,63 @@
+#![enable(implicit_some)]
+// Strata: a block world built at run time by scripts/terrain.spk (chunk
+// meshes through entity.set_mesh_data) and explored by scripts/player.spk.
+(
+  version: 2,
+  name: "Strata",
+  settings: (
+    gravity: (0.0, -9.81, 0.0),
+    environment: (
+      exposure_ev: 0.0,
+      tonemapping: Aces,
+      ibl_intensity: 0.75,
+      sky_intensity: 1.2,
+      sky_tint: (0.9, 1.0, 1.1),
+      show_skybox: true,
+      bloom: (enabled: true, threshold: 1.2, intensity: 0.08),
+      ssao: (enabled: true, radius: 0.6, intensity: 0.8, direct_lighting: 0.2),
+      shadows: (enabled: true, cascades: 3, resolution: 2048, max_distance: 70.0, pcf_radius: 1.5),
+      fog: (enabled: true, mode: Exponential, color: (0.66, 0.78, 0.86), density: 0.012, start: 30.0, sky_tint: 0.7, sun_scattering: 0.3, max_opacity: 0.95),
+      grading: (temperature: -2.0, contrast: 1.08, saturation: 1.15, vignette_intensity: 0.15, vignette_smoothness: 0.6),
+      msaa_samples: 4,
+      fxaa: false,
+    ),
+  ),
+  entities: [
+    (
+      id: 1,
+      name: "Sun",
+      transform: (translation: (0.0, 60.0, 0.0), rotation: (-0.4545, -0.3266, -0.1774, 0.8105), scale: (1.0, 1.0, 1.0)),
+      directional_light: (color: (1.0, 0.94, 0.84), intensity: 3.6, cast_shadows: true),
+    ),
+    (
+      id: 2,
+      name: "World",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      script: (path: "scripts/terrain.spk"),
+    ),
+    (
+      id: 3,
+      name: "Player",
+      tags: ["player"],
+      transform: (translation: (64.5, 60.0, 64.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      rigid_body: (body_type: KinematicPosition),
+      collider: (shape: Capsule(half_height: 0.6, radius: 0.3), friction: 0.0),
+      character_controller: (),
+      script: (path: "scripts/player.spk"),
+    ),
+    (
+      id: 4,
+      name: "Head",
+      parent: 3,
+      transform: (translation: (0.0, 0.65, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      camera: (fov_y_degrees: 70.0, near: 0.05, far: 300.0, primary: true),
+      audio_listener: (volume: 1.0),
+    ),
+    (
+      id: 5,
+      name: "Selection",
+      transform: (translation: (0.0, -100.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.02, 1.02, 1.02)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.02, 0.02, 0.02, 0.38), metallic: 0.0, roughness: 1.0, alpha_mode: Blend), cast_shadows: false),
+    ),
+  ],
+)

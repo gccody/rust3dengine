@@ -110,6 +110,14 @@ impl SceneRenderer {
                 };
                 self.instance_batches.push(batch(handle, &material));
             }
+            MeshSource::Generated(m) => {
+                let material = match asset {
+                    Some(m) => m,
+                    None => self.material(ctx, assets, &Material::default()),
+                };
+                let handle = self.generated(ctx, m);
+                self.instance_batches.push(batch(handle, &material));
+            }
             MeshSource::Editable(m) => {
                 let material = match asset {
                     Some(m) => m,
