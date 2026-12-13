@@ -221,7 +221,9 @@ impl GpuDraw {
     }
 }
 
-/// Per-frame UV transform rows of one material bind group (5 textures × 2 rows).
+/// Per-frame UV transform rows of one material bind group (5 textures × 2 rows). The `w`
+/// of rows 0, 1 and 2 hold the [`crate::frame::TextureAtlas`] columns, rows and inset
+/// (columns 0: no atlas).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(crate) struct UvTransformUniform {
@@ -234,6 +236,11 @@ impl UvTransformUniform {
         for (i, [r0, r1]) in material.slot_uv_rows().into_iter().enumerate() {
             rows[i * 2] = [r0[0], r0[1], r0[2], 0.0];
             rows[i * 2 + 1] = [r1[0], r1[1], r1[2], 0.0];
+        }
+        if let Some(atlas) = material.atlas.map(crate::frame::TextureAtlas::sanitized) {
+            rows[0][3] = atlas.columns as f32;
+            rows[1][3] = atlas.rows as f32;
+            rows[2][3] = atlas.inset;
         }
         Self { rows }
     }

@@ -258,6 +258,9 @@ pub struct MaterialParams {
     pub stylized: StylizedShading,
     /// Clearcoat, sheen and specular layers (none by default).
     pub layers: MaterialLayers,
+    /// The textures are an atlas of equal cells that the mesh's UVs address cell by cell,
+    /// repeating within a cell (see [`TextureAtlas`]); `None`: plain texture coordinates.
+    pub atlas: Option<TextureAtlas>,
     /// A custom material shader and its parameters (`None`: the built-in shading). A
     /// destroyed or failed shader falls back to the built-in shading.
     pub custom: Option<crate::custom_shader::CustomShading>,
@@ -287,8 +290,61 @@ impl Default for MaterialParams {
             texture_samplers: [None; 5],
             stylized: StylizedShading::default(),
             layers: MaterialLayers::default(),
+            atlas: None,
             custom: None,
         }
+    }
+}
+
+/// A texture atlas of `columns` x `rows` equal cells that mesh UVs address cell by cell, so
+/// one face can repeat a cell's texture across it: a greedy-meshed voxel face of 5 x 3
+/// blocks is one quad, not fifteen, and still shows fifteen block textures.
+///
+/// A UV's whole part divided by [`TextureAtlas::SPAN`] picks the cell (`u` its column, `v`
+/// its row, from the top left) and the rest is the position within it in repeats: `(2 *
+/// 1024 + 3.5, 1 * 1024 + 0.25)` is a quarter down and halfway across a repeat of the cell
+/// in column 2, row 1. A quad spans less than `SPAN` repeats (split longer ones), and an
+/// atlas has at most [`TextureAtlas::MAX_CELLS`] cells a side: UVs stay small enough for
+/// `f32` to place texels exactly. Each repeat shows the cell's texture without its `inset` margin (the
+/// padding atlases keep around a texture so mipmaps do not bleed between cells). Sampling
+/// uses the gradients of the unwrapped position, so the repeats' seams pick the same mip
+/// level as their neighbours. The UV transforms do not apply to an atlas material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextureAtlas {
+    /// Cells across.
+    pub columns: u32,
+    /// Cells down.
+    pub rows: u32,
+    /// The margin around each cell's texture, as a fraction of the cell (0 to just under
+    /// 0.5).
+    pub inset: f32,
+}
+
+impl TextureAtlas {
+    /// How far apart cells are in UV units: positions within a cell stay below it.
+    pub const SPAN: f32 = 1024.0;
+    /// The most cells along each side (UVs up to `64 * 1024` still resolve 1/128 repeat).
+    pub const MAX_CELLS: u32 = 64;
+
+    /// The atlas with its sizes kept to `1..=MAX_CELLS` cells and its inset to
+    /// `[0, 0.49]` (non-finite: 0).
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            columns: self.columns.clamp(1, Self::MAX_CELLS),
+            rows: self.rows.clamp(1, Self::MAX_CELLS),
+            inset: if self.inset.is_finite() {
+                self.inset.clamp(0.0, 0.49)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// The UV of position `local` (in repeats) within cell (`column`, `row`).
+    #[must_use]
+    pub fn uv(column: u32, row: u32, local: Vec2) -> Vec2 {
+        Vec2::new(column as f32, row as f32) * Self::SPAN + local
     }
 }
 
@@ -416,6 +472,13 @@ impl MaterialParams {
             uv: self
                 .slot_uv_rows()
                 .map(|[a, b]| [a[0], a[1], a[2], b[0], b[1], b[2]].map(f32::to_bits)),
+            atlas: self
+                .atlas
+                .map(|a| {
+                    let a = a.sanitized();
+                    [a.columns, a.rows, a.inset.to_bits()]
+                })
+                .unwrap_or_default(),
             shader_textures: None,
         }
     }
@@ -446,6 +509,8 @@ pub(crate) struct MaterialKey {
     /// The five slot samplers, [`SamplerOptions::bits`] each, slot `i` at bit `5 i`.
     pub samplers: u32,
     pub uv: [[u32; 6]; 5],
+    /// [`TextureAtlas`] columns, rows and inset bits (zero: no atlas).
+    pub atlas: [u32; 3],
     /// A custom shader's own textures: the group then has the textured layout.
     pub shader_textures: Option<ShaderTextureKey>,
 }
@@ -1516,6 +1581,50 @@ mod tests {
         assert_eq!(m.roughness, 0.5);
         assert_eq!(m.texture_key(), [None; 5]);
         assert!(!m.double_sided);
+    }
+
+    #[test]
+    fn texture_atlases_are_sanitized_keyed_and_uploaded() {
+        // Cell (2, 1), a quarter across and half down a repeat.
+        assert_eq!(
+            TextureAtlas::uv(2, 1, Vec2::new(3.25, 0.5)),
+            Vec2::new(2.0 * 1024.0 + 3.25, 1024.0 + 0.5)
+        );
+        let bad = TextureAtlas {
+            columns: 0,
+            rows: 1_000_000,
+            inset: f32::NAN,
+        }
+        .sanitized();
+        assert_eq!(
+            (bad.columns, bad.rows, bad.inset),
+            (1, TextureAtlas::MAX_CELLS, 0.0)
+        );
+        let wide = TextureAtlas {
+            columns: 4,
+            rows: 4,
+            inset: 3.0,
+        };
+        assert_eq!(wide.sanitized().inset, 0.49);
+        // An atlas is part of the material key (and with it the bind group's uniforms).
+        let plain = MaterialParams::default();
+        let mut atlas = MaterialParams {
+            atlas: Some(TextureAtlas {
+                columns: 4,
+                rows: 2,
+                inset: 0.25,
+            }),
+            ..MaterialParams::default()
+        };
+        assert_ne!(plain.material_key(), atlas.material_key());
+        let rows = crate::uniforms::UvTransformUniform::new(&atlas).rows;
+        assert_eq!([rows[0][3], rows[1][3], rows[2][3]], [4.0, 2.0, 0.25]);
+        let rows = crate::uniforms::UvTransformUniform::new(&plain).rows;
+        assert_eq!([rows[0][3], rows[1][3], rows[2][3]], [0.0; 3]);
+        // Out-of-range atlases upload their sanitized sizes.
+        atlas.atlas = Some(bad);
+        let rows = crate::uniforms::UvTransformUniform::new(&atlas).rows;
+        assert_eq!([rows[0][3], rows[1][3]], [1.0, 64.0]);
     }
 
     #[test]

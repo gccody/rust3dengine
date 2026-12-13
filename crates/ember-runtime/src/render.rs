@@ -92,6 +92,10 @@ pub use lightmaps::{
 pub use editable_meshes::editable_mesh_parts;
 pub use generated_meshes::generated_mesh_data;
 
+// Scene materials and the renderer agree on how far apart atlas cells are.
+const _: () =
+    assert!(ember_core::components::TextureAtlas::SPAN == ember_renderer::TextureAtlas::SPAN);
+
 pub use model_loads::ModelLoad;
 
 use crate::hud::{HudRenderer, UiCommand};
@@ -2714,6 +2718,11 @@ impl SceneRenderer {
             texture_samplers: slot_samplers(m),
             stylized: crate::render_effects::stylized(&m.stylized),
             layers: crate::render_effects::material_layers(&m.layers),
+            atlas: (!m.atlas.is_off()).then_some(ember_renderer::TextureAtlas {
+                columns: m.atlas.columns,
+                rows: m.atlas.rows,
+                inset: m.atlas.inset,
+            }),
             custom: None,
         };
         self.shaders.apply(

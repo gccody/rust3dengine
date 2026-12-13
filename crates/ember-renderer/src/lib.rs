@@ -94,7 +94,7 @@ pub use frame::{
     DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawChanges, DrawItem, DrawLightmap,
     DrawLod, FrameDesc, InstanceBatch, JointMatrix, LightTextureId, MaterialLayers, MaterialParams,
     MeshHandle, MeshInstance, PointLightDesc, SamplerOptions, SpotLightDesc, SunCookie,
-    TextureFilter, TextureHandle, TextureWrap, UvTransform, sanitized_fade,
+    TextureAtlas, TextureFilter, TextureHandle, TextureWrap, UvTransform, sanitized_fade,
 };
 pub use gpu_particles::{
     GPU_CURVE_SAMPLES, GpuParticleCurves, GpuParticleEmitter, GpuParticleNoise, GpuParticleSpawn,

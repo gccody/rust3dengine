@@ -26,7 +26,7 @@ use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{Vec2, Vec3};
 use ember_runtime::core::lookdev::{self, MaterialOverrides, UvTransform};
 use ember_runtime::core::material_instance;
-use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
+use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource, TextureAtlas};
 use ember_runtime::renderer::CustomShaderInfo;
 
 use super::field_hints::MATERIAL_EXT;
@@ -881,6 +881,33 @@ fn uv_rows(u: &mut Ui, t: &mut UvTransform) -> bool {
     c
 }
 
+/// The texture atlas rows: cells across and down, and the margin around each cell.
+fn atlas_rows(u: &mut Ui, a: &mut TextureAtlas) -> bool {
+    let mut c = row_with_tip(
+        u,
+        "Atlas columns",
+        Some(
+            "The textures are an atlas of this many equal cells across; mesh UVs pick a cell by their whole part (column × 1024) and repeat within it. 0 = no atlas.",
+        ),
+        |u| widgets::number(u, egui::DragValue::new(&mut a.columns).range(0..=64)).changed(),
+    );
+    u.add_enabled_ui(a.columns > 0, |u| {
+        c |= row_with_tip(
+            u,
+            "Atlas rows",
+            Some("Cells down the atlas (a UV's row × 1024 picks one)."),
+            |u| widgets::number(u, egui::DragValue::new(&mut a.rows).range(0..=64)).changed(),
+        );
+        c |= row_with_tip(
+            u,
+            "Atlas inset",
+            Some("The margin around each cell's texture, as a fraction of the cell: 32-pixel cells holding 16-pixel textures have 0.25."),
+            |u| widgets::drag_f32(u, &mut a.inset, 0.005, 0.0..=0.49).changed(),
+        );
+    });
+    c
+}
+
 /// Transparency mode (and cutoff) rows.
 fn alpha_rows(u: &mut Ui, salt: u64, m: &mut Material) -> bool {
     let mut c = false;
@@ -1017,6 +1044,11 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
             ctx,
         );
         c |= uv_rows(u, &mut m.uv_transform);
+        // Atlases are for script-built meshes (voxel faces); the Simple view leaves them
+        // out until one is set.
+        if super::simple_mode::show_advanced(u, m.atlas.is_off()) {
+            c |= atlas_rows(u, &mut m.atlas);
+        }
         c |= super::render_tools::sampler_rows(u, salt, m);
         c |= super::render_tools::slot_sampler_rows(u, salt, m);
     });

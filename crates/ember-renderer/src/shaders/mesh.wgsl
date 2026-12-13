@@ -337,6 +337,26 @@ fn material_uv(slot: u32, uv: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(dot(uv_transforms[slot * 2u].xyz, h), dot(uv_transforms[slot * 2u + 1u].xyz, h));
 }
 
+// How far apart texture atlas cells are in UV units (`TextureAtlas::SPAN`).
+const ATLAS_SPAN: f32 = 1024.0;
+
+// Samples texture slot `slot` of the material at mesh UV `uv`. Atlas materials (columns in
+// `uv_transforms[0].w`, rows in `[1].w`, inset in `[2].w`) read the UV's cell and repeat
+// within it, with the gradients of the unwrapped position so seams between repeats pick
+// the mip level of their neighbours; the others apply the slot's UV transform.
+fn material_texel(t: texture_2d<f32>, s: sampler, slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    let grid = vec2<f32>(uv_transforms[0].w, uv_transforms[1].w);
+    if grid.x < 0.5 {
+        return textureSample(t, s, material_uv(slot, uv));
+    }
+    let cell = floor(uv / ATLAS_SPAN);
+    let local = uv - cell * ATLAS_SPAN;
+    let inset = uv_transforms[2].w;
+    let scale = (1.0 - 2.0 * inset) / grid;
+    let at = (cell + vec2<f32>(inset)) / grid + fract(local) * scale;
+    return textureSampleGrad(t, s, at, dpdx(local) * scale, dpdy(local) * scale);
+}
+
 const MAX_LOCAL_LIGHTS: u32 = 128u;
 const MAX_DIR_LIGHTS: u32 = 4u;
 // Slightly below the largest half float (65504).
@@ -1067,7 +1087,7 @@ fn coverage(in: VertexOut, front: bool) -> f32 {
         return surface_at(in, front).alpha;
     }
     let d = draws[in.draw];
-    return d.base_color.a * in.color.a * textureSample(t_base_color, s_material, material_uv(0u, in.uv)).a;
+    return d.base_color.a * in.color.a * material_texel(t_base_color, s_material, 0u, in.uv).a;
 }
 
 // Geometric normal and tangent of the side being shaded.
@@ -1151,11 +1171,11 @@ fn surface_at(in: VertexOut, front: bool) -> Surface {
 // `surface` function is told (surface captures see each probe's own).
 fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface {
     let d = draws[in.draw];
-    let base_tex = textureSample(t_base_color, s_material, material_uv(0u, in.uv));
-    let mr_tex = textureSample(t_metallic_roughness, s_metallic_roughness, material_uv(1u, in.uv));
-    let normal_tex = textureSample(t_normal, s_normal, material_uv(2u, in.uv));
-    let occlusion_tex = textureSample(t_occlusion, s_occlusion, material_uv(3u, in.uv)).r;
-    let emissive_tex = textureSample(t_emissive, s_emissive, material_uv(4u, in.uv)).rgb;
+    let base_tex = material_texel(t_base_color, s_material, 0u, in.uv);
+    let mr_tex = material_texel(t_metallic_roughness, s_metallic_roughness, 1u, in.uv);
+    let normal_tex = material_texel(t_normal, s_normal, 2u, in.uv);
+    let occlusion_tex = material_texel(t_occlusion, s_occlusion, 3u, in.uv).r;
+    let emissive_tex = material_texel(t_emissive, s_emissive, 4u, in.uv).rgb;
     let frame = geometric_frame(in, front);
     var n = frame.normal;
     if any(frame.tangent != vec3<f32>(0.0)) {

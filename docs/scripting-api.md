@@ -887,7 +887,12 @@ reuse entities instead of spawning new ones. `projects/voxel` streams an
 endless block world this way, with far-land tiles out to 2048 blocks that
 replace each other with cross-fades (`fade`) instead of popping. The mesh draws with the entity's
 material (`material_asset`, `color`, ...); a pixel-art texture atlas
-wants a material asset with `filter: Nearest` for crisp texels. The scene keeps the mesh if it
+wants a material asset with `filter: Nearest` for crisp texels. A material with an `atlas`
+(`atlas: (columns: 4, rows: 4, inset: 0.25)`) lets one quad repeat an atlas cell across it,
+so a greedy mesher can merge a 5 x 3 patch of equal block faces into one quad that still
+shows fifteen block textures: give the corners `vec2(column * 1024 + x, row * 1024 + y)`
+with `x` and `y` running over the quad in blocks (below 1024; `inset` is the padding around
+each cell's texture, as a fraction of the cell). The scene keeps the mesh if it
 is saved while one exists (Godot's `ArrayMesh`, Unity's `Mesh.SetVertices`).
 
 ## `world`

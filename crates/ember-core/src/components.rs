@@ -341,6 +341,38 @@ impl AlphaMode {
     }
 }
 
+/// A texture atlas of `columns` x `rows` equal cells that a mesh's UVs address cell by cell,
+/// so one face can repeat a cell's texture across it (a greedy-meshed voxel face of 5 x 3
+/// blocks is one quad showing fifteen block textures).
+///
+/// A UV's whole part divided by [`TextureAtlas::SPAN`] (1024) picks the cell (`u` its
+/// column, `v` its row, from the top left) and the rest is the position within it in
+/// repeats: `u = column * 1024 + x`, `v = row * 1024 + y`, `x` and `y` below 1024 (split
+/// longer quads). At most 64 cells a side. Each repeat shows the cell
+/// without its `inset` margin (the padding an atlas keeps around each texture so mipmaps
+/// do not bleed between cells). The UV transforms do not apply to an atlas material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextureAtlas {
+    /// Cells across, at most 64 (0: no atlas, the UVs are plain texture coordinates).
+    pub columns: u32,
+    /// Cells down, at most 64 (0: no atlas).
+    pub rows: u32,
+    /// The margin around each cell's texture as a fraction of the cell (0 to 0.49): an atlas
+    /// of 32-pixel cells holding 16-pixel textures has 0.25.
+    pub inset: f32,
+}
+
+impl TextureAtlas {
+    /// How far apart cells are in UV units (positions within a cell stay below it).
+    pub const SPAN: f32 = 1024.0;
+
+    /// Whether the material has no atlas (`columns` or `rows` is zero).
+    pub fn is_off(&self) -> bool {
+        self.columns == 0 || self.rows == 0
+    }
+}
+
 /// PBR metallic-roughness material parameters.
 ///
 /// For [`MeshSource::Gltf`] meshes the asset's own materials are used unless
@@ -416,6 +448,11 @@ pub struct Material {
     /// the defaults, so materials without them keep their files unchanged.
     #[serde(skip_serializing_if = "MaterialLayers::is_default")]
     pub layers: MaterialLayers,
+    /// The textures are an atlas of equal cells that the mesh's UVs address cell by cell,
+    /// repeating within a cell (see [`TextureAtlas`]): one quad of a greedy-meshed voxel
+    /// face shows a block texture per block. Off by default; not written when off.
+    #[serde(skip_serializing_if = "TextureAtlas::is_off")]
+    pub atlas: TextureAtlas,
     /// Custom material shader: `builtin:<id>` (a preset such as `builtin:dissolve`) or a
     /// project `.wgsl` file (see [`crate::material_shader`] and `docs/custom-shaders.md`).
     /// `None`: the built-in shading.
@@ -459,6 +496,7 @@ impl Default for Material {
             texture_samplers: TextureSamplers::default(),
             stylized: StylizedShading::default(),
             layers: MaterialLayers::default(),
+            atlas: TextureAtlas::default(),
             shader: None,
             shader_params: BTreeMap::new(),
             shader_textures: BTreeMap::new(),

@@ -2064,6 +2064,7 @@ impl Renderer {
             texture_samplers: m.samplers.map(Some),
             stylized: crate::effects::StylizedShading::default(),
             layers: m.layers,
+            atlas: None,
             custom: None,
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);
