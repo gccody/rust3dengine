@@ -231,7 +231,7 @@ fn fbm_grid(x0: int, z0: int, scale: float, dx: float, dz: float, seed: int, oct
         zs.push(float(z0 + i) * scale + dz)
     }
     var sum: [float] = []
-    for i in 0..CHUNK * CHUNK {
+    for _i in 0..CHUNK * CHUNK {
         sum.push(0.0)
     }
     var lattice: [float] = []

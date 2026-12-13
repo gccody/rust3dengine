@@ -234,6 +234,24 @@ fn every_script_compiles_and_its_tests_pass() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+    // Nor warnings: the player and the editor console show them.
+    for path in assets.list() {
+        if !path.ends_with(".spk") {
+            continue;
+        }
+        let source = String::from_utf8(assets.read(&path).unwrap()).unwrap();
+        let (module, diags) = runtime.lint_in(assets.as_ref(), &path, &source);
+        assert!(module.is_some(), "{path} compiles");
+        assert!(
+            diags.is_empty(),
+            "{path}: {}",
+            diags
+                .iter()
+                .map(|d| d.rendered.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
     let report = run_tests(
         assets,
         &SimulationSettings::default(),

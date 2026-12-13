@@ -45,7 +45,7 @@
 //! not grow across scene changes.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -1164,6 +1164,18 @@ impl RetainedDraws {
     }
 }
 
+/// The meshes `draws` draws. A frame that keeps the last frame's draws never asks the
+/// mesh caches (generated, editable, painted) for those meshes again, so their sweeps
+/// count the meshes still on screen as used through this set instead of freeing (and
+/// then uploading again) everything that has not moved.
+fn drawn_meshes(draws: &[DrawItem]) -> HashSet<MeshHandle> {
+    draws
+        .iter()
+        .map(|d| d.mesh)
+        .filter(|&m| m != MeshHandle::NONE)
+        .collect()
+}
+
 /// The draw a removed entity's draws are replaced with while their range is free (see
 /// [`RetainedDraws`]): its mesh never resolves, so the renderer skips it.
 fn hole() -> DrawItem {
@@ -1355,6 +1367,8 @@ pub struct SceneRenderer {
     editable_meshes: editable_meshes::EditableCache,
     /// GPU meshes of the meshes scripts generate (see `generated_meshes`).
     generated_meshes: generated_meshes::GeneratedCache,
+    /// Generated mesh versions uploaded so far (see `generated_meshes`).
+    generated_uploads: u64,
     /// GPU meshes of vertex-painted instances (see `painted_meshes`).
     painted: painted_meshes::PaintedCache,
     models: HashMap<String, CachedModel>,
@@ -1783,6 +1797,7 @@ impl SceneRenderer {
             primitives: HashMap::new(),
             editable_meshes: HashMap::new(),
             generated_meshes: HashMap::new(),
+            generated_uploads: 0,
             painted: painted_meshes::PaintedCache::default(),
             models: HashMap::new(),
             textures: HashMap::new(),

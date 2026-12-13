@@ -12,7 +12,10 @@
 //! pile up GPU memory, so an entry whose version nothing else holds any more
 //! (the cache owns the last reference: the entity got a new mesh, or was
 //! despawned) is freed at the next extraction. Versions still held but not
-//! drawn (a hidden entity) are freed after a while like editable meshes.
+//! drawn (a hidden entity) are freed after a while like editable meshes;
+//! what is still on screen counts as drawn even when the frame reused the
+//! last frame's draws without asking this cache (`drawn_meshes`), so a
+//! static chunk is uploaded once, not again every few hundred frames.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -80,6 +83,7 @@ impl SceneRenderer {
             return entry.handle;
         }
         let handle = self.renderer.create_mesh(ctx, &generated_mesh_data(mesh));
+        self.generated_uploads += 1;
         self.generated_meshes.insert(
             key,
             CachedGenerated {
@@ -97,12 +101,26 @@ impl SceneRenderer {
         self.generated_meshes.len()
     }
 
+    /// Number of generated mesh versions uploaded to the GPU so far
+    /// (diagnostics and tests: a mesh that stays on screen is uploaded once).
+    pub fn generated_uploads(&self) -> u64 {
+        self.generated_uploads
+    }
+
     /// Frees the GPU meshes of versions nothing else holds any more (every
     /// extraction) and of versions no draw used for a while; cached draws
     /// are made again when anything was freed.
     pub(super) fn sweep_generated_meshes(&mut self) {
         let now = self.extract_count;
         let check_unused = now.is_multiple_of(SWEEP_EVERY);
+        if check_unused {
+            let drawn = super::drawn_meshes(&self.draws);
+            for entry in self.generated_meshes.values_mut() {
+                if drawn.contains(&entry.handle) {
+                    entry.last_used = now;
+                }
+            }
+        }
         let stale: Vec<usize> = self
             .generated_meshes
             .iter()

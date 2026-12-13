@@ -128,6 +128,12 @@ impl SceneRenderer {
         if !now.is_multiple_of(SWEEP_EVERY) {
             return;
         }
+        let drawn = super::drawn_meshes(&self.draws);
+        for entry in self.painted.meshes.values_mut() {
+            if drawn.contains(&entry.mesh) {
+                entry.last_used = now;
+            }
+        }
         let stale: Vec<PaintKey> = self
             .painted
             .meshes

@@ -385,7 +385,7 @@ fn load_chunk(cx: int, cz: int) {
     } else {
         s = slot_state.len()
         if empty_chunk.len() == 0 {
-            for i in 0..blocks.CHUNK_VOLUME {
+            for _i in 0..blocks.CHUNK_VOLUME {
                 empty_chunk.push(blocks.AIR)
             }
         }
@@ -547,16 +547,16 @@ fn fill_column(vx: [int], start: int, top: int, old_top: int) {
         surface = blocks.FROST
         rock_end = top
     }
-    for y in 0..rock_end {
+    for _y in 0..rock_end {
         vx[i] = blocks.ROCK
         i += 256
     }
-    for y in rock_end..top {
+    for _y in rock_end..top {
         vx[i] = upper
         i += 256
     }
     vx[i] = surface
-    for y in top + 1..old_top + 1 {
+    for _y in top + 1..old_top + 1 {
         i += 256
         vx[i] = blocks.AIR
     }
@@ -804,7 +804,7 @@ fn load_edits() {
 /// the two in-plane steps towards each corner (ambient occlusion) and the
 /// atlas tile of every block face.
 fn build_tables() {
-    for i in 0..PAD_SIZE {
+    for _i in 0..PAD_SIZE {
         pad.push(blocks.AIR)
     }
     // Under the world: solid, so its bottom faces are never built.
@@ -883,7 +883,7 @@ fn fill_pad(s: int, y0: int, y1: int) {
                 for z in sz0..sz1 {
                     var src = (y << 8) + (z << 4) + sx0
                     var dst = (y + 1) * PAD_LAYER + (pz0 + z - sz0) * PAD + px0
-                    for x in sx0..sx1 {
+                    for _x in sx0..sx1 {
                         pd[dst] = vx[src]
                         src += 1
                         dst += 1

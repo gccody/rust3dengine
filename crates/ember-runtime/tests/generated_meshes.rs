@@ -289,3 +289,66 @@ fn renderer_draws_vertex_colours_and_frees_replaced_versions() {
     assert_eq!(renderer.generated_gpu_meshes(), 0);
     assert!(renderer.take_errors().is_empty());
 }
+
+/// A generated mesh that stays on screen is uploaded once. Frames that keep
+/// the last frame's draws never ask the generated-mesh cache for it, and the
+/// cache used to take that for "unused": every few hundred frames it freed
+/// every chunk of a block world, and the next frame uploaded them all again
+/// (an 80 ms hitch with a few hundred chunks). Hidden meshes are still freed.
+#[test]
+fn meshes_on_screen_are_uploaded_once_and_hidden_ones_freed() {
+    let ctx = match GpuContext::new_headless() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let files = FsAssetSource::new(dir.path());
+    let mut settings = SceneSettings::default();
+    let env = &mut settings.environment;
+    env.show_skybox = false;
+    env.bloom.enabled = false;
+    env.ssao.enabled = false;
+    env.auto_exposure.enabled = false;
+    let mut world = World::new();
+    let e = world.spawn_named("Chunk");
+    world.insert(e, Transform::default()).unwrap();
+    world
+        .insert(
+            e,
+            MeshRenderer {
+                mesh: quad(0.0, Vec4::ONE),
+                ..MeshRenderer::default()
+            },
+        )
+        .unwrap();
+    world.update_global_transforms();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 6.0, 0.01), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let shoot = |renderer: &mut SceneRenderer, world: &World, frames: usize| {
+        for _ in 0..frames {
+            renderer
+                .render_to_rgba(&ctx, world, &settings, &files, camera, &[], &[], 4, 4)
+                .unwrap();
+        }
+    };
+    // Well past the cache's "unused for a while" (600 frames, checked every 256).
+    shoot(&mut renderer, &world, 1000);
+    assert_eq!(renderer.generated_uploads(), 1, "uploaded once");
+    assert_eq!(renderer.generated_gpu_meshes(), 1);
+    // Hidden, the entity still holds the mesh, but it is not drawn: freed.
+    world.get_mut::<MeshRenderer>(e).unwrap().visible = false;
+    shoot(&mut renderer, &world, 1000);
+    assert_eq!(
+        renderer.generated_gpu_meshes(),
+        0,
+        "hidden meshes are freed"
+    );
+    // Shown again: uploaded again.
+    world.get_mut::<MeshRenderer>(e).unwrap().visible = true;
+    shoot(&mut renderer, &world, 1);
+    assert_eq!(renderer.generated_uploads(), 2);
+    assert!(renderer.take_errors().is_empty());
+}
